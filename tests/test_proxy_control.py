@@ -316,7 +316,7 @@ class ProxyControlTests(unittest.TestCase):
                       '192.0.0.9','198.18.0.1','203.0.113.1','255.255.255.255','::1',
                       'example.com','82.110.234.167:443','82.110.234.167:80','82.110.234.167 extra']:
             client=Mock()
-            with self.subTest(value=value),self.assertRaises(control.Problem):
+            with self.subTest(value=value),patch.object(pc,'configuration',return_value=(('token','zone','nj.example.com'),8443,self.config)),self.assertRaises(control.Problem):
                 self.call('/fd8443 '+value,client)
             client.records.assert_not_called();client.request.assert_not_called()
 
@@ -568,6 +568,60 @@ class ProxyControlTests(unittest.TestCase):
         self.assertIn('UPDATED /fd443',answer)
         self.assertIn('UPDATED /fd8443',answer)
 
+    def test_auto_same_port_selects_hkg_for_tj_and_nrt_for_nj(self):
+        nrt=dict(self.row,ip='8.216.106.207',colo='NRT',mbps=50)
+        self.config.allowed_nodes=frozenset(pc.proxy_scan.key(r) for r in [self.row,nrt])
+        self.write_snapshot(regions={'HKG':[self.row],'NRT':[nrt]})
+        self.settings.runtime=self.config.output
+        payload=json.loads((self.config.output/'best-proxy-ips.json').read_text())
+        scan=SimpleNamespace(control_env=dict(CF_PROXY_DNS_AUTO_ENABLED='1',
+            CF_PROXY_DNS_443_NAME='tj.example.com',CF_PROXY_DNS_8443_NAME='nj.example.com'))
+        clients={'tj.example.com':Client(),'nj.example.com':Client()}
+        for name,c in clients.items():
+            c.name=name
+            for r in c.rows:r['name']=name
+        def cfg(settings,slot):
+            config=copy.copy(self.config);config.preferred_colo='HKG' if slot==443 else 'NRT'
+            return ('token','zone','tj.example.com' if slot==443 else 'nj.example.com'),443,config
+        probe=Mock(return_value=20)
+        with patch.object(control,'Settings',return_value=self.settings),patch.object(pc,'configuration',side_effect=cfg):
+            answer=pc.auto_after_scan(scan,payload,probe=probe,sleep=lambda _:None,
+                lock=contextlib.nullcontext,client_factory=lambda token,zone,name:clients[name])
+        self.assertEqual(clients['tj.example.com'].rows[0]['content'],self.row['ip'])
+        self.assertEqual(clients['nj.example.com'].rows[0]['content'],nrt['ip'])
+        self.assertEqual([c.args[0]['port'] for c in probe.call_args_list],[443]*4)
+        self.assertIn('HKG 优先',answer);self.assertIn('NRT 优先',answer)
+
+    def test_remapped_nj_manual_requires_actual_443_and_never_tests_8443(self):
+        client=Client();client.name='nj.example.com'
+        for r in client.rows:r['name']=client.name
+        public=Mock(return_value=dict(colo='NRT',tcp_ms=20))
+        with patch.object(pc,'configuration',return_value=(('token','zone',client.name),443,self.config)):
+            with patch.object(client,'records',wraps=client.records) as records,self.assertRaises(control.Problem):
+                pc.handle('/fd8443 8.216.106.207:8443',self.settings,client=client,
+                    public_probe=public,lock=contextlib.nullcontext)
+            records.assert_not_called();public.assert_not_called()
+            pc.handle('/fd8443 8.216.106.207:443',self.settings,client=client,
+                public_probe=public,sleep=lambda _:None,lock=contextlib.nullcontext)
+        self.assertEqual(public.call_count,2)
+        self.assertTrue(all(c.args[0]['port']==443 for c in public.call_args_list))
+        self.assertEqual(client.rows[0]['content'],'8.216.106.207')
+
+    def test_current_fdcheck_uses_each_targets_actual_port(self):
+        def cfg(settings,slot):
+            return ('token','zone','tj.example.com' if slot==443 else 'nj.example.com'),443,self.config
+        def factory(token,zone,name):
+            c=Client();c.name=name
+            for r in c.rows:r['name']=name
+            return c
+        public=Mock(return_value=dict(colo='NRT',tcp_ms=20))
+        with patch.object(pc,'configuration',side_effect=cfg):
+            answer=pc.check_fd('/fdcheck',self.settings,public_probe=public,
+                lock=contextlib.nullcontext,sleep=lambda _:None,client_factory=factory)
+        self.assertEqual(public.call_count,4)
+        self.assertTrue(all(c.args[0]['port']==443 for c in public.call_args_list))
+        self.assertIn('tj.example.com',answer);self.assertIn('nj.example.com',answer)
+
     def test_inherited_lock_is_reused_without_unlocking_parent(self):
         import stat
         info=SimpleNamespace(st_mode=stat.S_IFREG,st_dev=1,st_ino=2)
@@ -579,12 +633,24 @@ class ProxyControlTests(unittest.TestCase):
 
 
 class ProxyPortConfigurationTests(unittest.TestCase):
+    def test_same_actual_port_can_have_independent_domains_and_preferences(self):
+        env=dict(CF_PROXY_DNS_NAME='tj.example.com',CF_PROXY_DNS_PORT='443',
+            CF_PROXY_DNS_8443_NAME='nj.example.com',CF_PROXY_DNS_443_PORT='443',
+            CF_PROXY_DNS_8443_PORT='443',CF_PROXY_DNS_443_COLO='HKG',CF_PROXY_DNS_8443_COLO='NRT')
+        settings=SimpleNamespace(proxy_control_env=env,dns=('token','zone','bj.example.com'))
+        with patch.object(pc.dns_update,'configuration',side_effect=lambda e:('token','zone',e['CF_DNS_NAME'])), \
+                patch.object(pc.proxy_scan,'Settings',side_effect=lambda *a,**kw:SimpleNamespace()):
+            tj=pc.configuration(settings,443);nj=pc.configuration(settings,8443)
+        self.assertEqual([tj[0][2],nj[0][2]],['tj.example.com','nj.example.com'])
+        self.assertEqual([tj[1],nj[1]],[443,443])
+        self.assertEqual([tj[2].preferred_colo,nj[2].preferred_colo],['HKG','NRT'])
+
     def test_explicit_ports_select_separate_names_without_rewriting_environment(self):
         env=dict(CF_PROXY_DNS_NAME='tj.example.com',CF_PROXY_DNS_PORT='443',CF_PROXY_DNS_8443_NAME='nj.example.com')
         settings=SimpleNamespace(proxy_control_env=env,dns=('token','zone','bj.example.com'))
         original=dict(env)
         def dns(values):return 'token','zone',values['CF_DNS_NAME']
-        with patch.object(pc.dns_update,'configuration',side_effect=dns),patch.object(pc.proxy_scan,'Settings',return_value='config'):
+        with patch.object(pc.dns_update,'configuration',side_effect=dns),patch.object(pc.proxy_scan,'Settings',return_value=SimpleNamespace()):
             self.assertEqual(pc.configuration(settings,443)[:2],(('token','zone','tj.example.com'),443))
             self.assertEqual(pc.configuration(settings,8443)[:2],(('token','zone','nj.example.com'),8443))
             del env['CF_PROXY_DNS_8443_NAME']

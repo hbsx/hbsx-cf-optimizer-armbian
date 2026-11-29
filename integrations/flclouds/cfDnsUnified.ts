@@ -60,16 +60,16 @@ function display(name: string, rows: { type: string; content: string }[]) {
 export async function oracleDnsCommand(command: string, cache: CandidateCache, fdProbe: FdProbe = checkFdEndpoint): Promise<string> {
     if (command === '/fdcheck') {
         const targets: FdCheckTarget[] = [], notices: string[] = [];
-        for(const port of [443,8443] as const) {
+        for(const slot of [443,8443] as const) {
             try {
-                const {client}=proxyRescueConfiguration(process.env,port), rows=await client.records();
+                const config=proxyRescueConfiguration(process.env,slot), {client}=config, port=Number(config.port), rows=await client.records();
                 const label=`FD ${port} · ${client.name}`;
                 const ips=[...new Set(rows.filter(r=>r.type==='A').map(r=>r.content))];
                 for(const ip of ips.slice(0,4))targets.push({ip,port,label});
                 if(!ips.length)notices.push(`${label}：暂无 IPv4 A 记录，未检测。`);
                 if(ips.length>4)notices.push(`${label}：本次检测前 4 个 IPv4，其余未检测。`);
                 if(rows.some(r=>r.type==='AAAA'))notices.push(`${label}：IPv6 FD 检测暂不支持。`);
-            } catch(error) {notices.push(`FD ${port}：${error instanceof RescueProblem ? error.message : '当前 DNS 查询失败'}，未检测。`);}
+            } catch(error) {notices.push(`FD ${slot === 443 ? 'tj' : 'nj'}：${error instanceof RescueProblem ? error.message : '当前 DNS 查询失败'}，未检测。`);}
         }
         return fdCheckCommand(command,fdProbe,targets,notices);
     }
@@ -79,8 +79,9 @@ export async function oracleDnsCommand(command: string, cache: CandidateCache, f
         const queries = command === '/tj' ? ['fd', 'fd8443'] : ['cf', 'fd', 'fd8443'];
         const replies = await Promise.all(queries.map(async kind => {
             try {
-                const client = kind === 'cf' ? new CloudflareRescue() : proxyRescueConfiguration(process.env, kind === 'fd8443' ? 8443 : 443).client;
-                return `${kind === 'cf' ? 'CF' : kind === 'fd8443' ? 'FD 8443' : 'FD 443'} · ${display(client.name, await client.records())}`;
+                const config = kind === 'cf' ? null : proxyRescueConfiguration(process.env, kind === 'fd8443' ? 8443 : 443);
+                const client = config ? config.client : new CloudflareRescue();
+                return `${config ? 'FD '+config.port : 'CF'} · ${display(client.name, await client.records())}`;
             } catch (error) {
                 return `${kind.toUpperCase()}：${error instanceof RescueProblem ? error.message : '查询失败'}`;
             }
@@ -91,8 +92,8 @@ export async function oracleDnsCommand(command: string, cache: CandidateCache, f
     let address: string, timestamp = '';
     if (fd?.ip) {
         address = fd.ip;
-    } else if (command === '/usecf' || command === '/use6' || command === '/usefd' || command === '/fd443' || command === '/fd8443') {
-        const row = cache.get(command === '/usecf' ? 'cf4' : command === '/use6' ? 'cf6' : command === '/fd8443' ? 'fd8443' : 'fd');
+    } else if (command === '/usecf' || command === '/use6' || command === '/usefd' || fd) {
+        const row = cache.get(command === '/usecf' ? 'cf4' : command === '/use6' ? 'cf6' : fd?.port === 8443 ? 'fd8443' : 'fd');
         address = row.ip; timestamp = `\nN1 优选时间：${row.generated_at}`;
     } else if (command.startsWith('/set ') || command.startsWith('/settj ')) {
         address = command.split(' ')[1];

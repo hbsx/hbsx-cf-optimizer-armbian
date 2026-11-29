@@ -59,14 +59,17 @@ def accepted_job(job, settings, seen, now=None):
             or not now < job['expires_at'] <= job['created_at'] + 120):
         return False
     command = job.get('command')
-    if command in ('/dns', '/usecf', '/usefd', '/use4', '/use6', '/fd443', '/fd8443', '/fdscan'):
+    if command in ('/dns', '/usecf', '/usefd', '/use4', '/use6', '/fd443', '/fd8443', '/fdtj', '/fdnj', '/fdscan'):
         return True
     if isinstance(command, str) and len(command) <= 64:
         try:
             if proxy_control.parse_fdcheck(command) is not None:
                 return True
-            if proxy_control.parse_fd(command) is not None:
-                return True
+            slot = proxy_control.fd_slot(command)
+            if slot is not None:
+                env = getattr(settings, 'proxy_control_env', {})
+                port = int(env.get('CF_PROXY_DNS_{}_PORT'.format(slot), '') or slot)
+                return proxy_control.parse_fd(command, port) is not None
             if proxy_control.parse(command) is not None:
                 return True
         except control.Problem:
@@ -103,8 +106,6 @@ def snapshot_payload(settings, now=None):
     for key, expected_port in [('fd', 443), ('fd8443', 8443)]:
         try:
             _, port, config = proxy_control.configuration(settings, expected_port)
-            if port != expected_port:
-                continue
             rows, stamp = proxy_control.snapshot(config, port, dt.datetime.fromtimestamp(now, dt.timezone.utc))
             if rows:
                 result[key] = dict(ip=rows[0]['ip'], port=port, generated_at=stamp)
@@ -149,9 +150,8 @@ def execute_job(job, settings):
                 except control.Problem as error:
                     lines.append('FD {}：{}'.format(target_port, error))
             reply = '\n\n'.join(lines)
-        elif command == '/usefd' or proxy_control.parse_fd(command) is not None or command.startswith(('/usetj', '/settj')):
-            fd = proxy_control.parse_fd(command)
-            target_port = fd[0] if fd else 443 if command == '/usefd' else None
+        elif command == '/usefd' or proxy_control.fd_slot(command) is not None or command.startswith(('/usetj', '/settj')):
+            target_port = proxy_control.fd_slot(command) or (443 if command == '/usefd' else None)
             dns, _, _ = proxy_control.configuration(settings, target_port) if target_port else proxy_control.configuration(settings)
             mapped = '/fd443' if command == '/usefd' else command
             deadline = time.monotonic() + max(0, job['expires_at'] - time.time() - 35)

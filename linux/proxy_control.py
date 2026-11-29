@@ -15,7 +15,7 @@ import dns_update
 import proxy_scan
 import telegram_control as control
 
-USAGE = '/fd443 [IPv4或IPv4:443] 更新 tj\n/fd8443 [IPv4或IPv4:8443] 更新 nj\n/fdcheck 检测当前 tj/nj；/fdcheck IPv4:TLS端口 检测指定地址，均不改 DNS\n不带 IP 使用同端口优选第一名；自定义 IP 仅做公开 TLS 检查。\n/tj 查询；/usetj [地区] [名次]；/settj IPv4 使用已授权地址'
+USAGE = '/fd443 [IPv4或IPv4:443] 更新 tj\n/fd8443 [IPv4或IPv4:443] 更新 nj（NRT，实际端口 443）\n/fdcheck 检测当前 tj/nj；/fdcheck IPv4:TLS端口 检测指定地址，均不改 DNS\n不带 IP 使用同端口优选第一名；自定义 IP 仅做公开 TLS 检查。\n/tj 查询；/usetj [地区] [名次]；/settj IPv4 使用已授权地址'
 
 
 class CheckLimited(control.Problem):
@@ -31,6 +31,12 @@ FAILED_CANDIDATES = {}
 FAILURE_TTL = 15 * 60
 MAX_SWITCH_CANDIDATES = 8
 READONLY_RUNTIME = control.Path('/run/cf-optimizer-bridge')
+FD_SLOTS = {'/fd443': 443, '/fdtj': 443, '/fd8443': 8443, '/fdnj': 8443}
+
+
+def fd_slot(text):
+    words = text.strip().split()
+    return FD_SLOTS.get(words[0]) if words else None
 
 
 def prune_failures(stamp):
@@ -59,19 +65,20 @@ def custom_address(value):
         raise control.Problem('FD 自定义地址须为公网 IPv4，不接受内网、保留地址或域名。') from None
 
 
-def parse_fd(text):
+def parse_fd(text, expected_port=None):
     words = text.strip().split()
-    if not words or words[0] not in ('/fd443', '/fd8443'):
+    slot = fd_slot(text)
+    if slot is None:
         return None
     if len(words) > 2:
         raise control.Problem(USAGE)
-    port = int(words[0][3:])
+    port = expected_port if expected_port is not None else slot
     if len(words) == 1:
-        return port, None
+        return slot, None
     parts = words[1].split(':')
     if len(parts) > 2 or len(parts) == 2 and parts[1] != str(port):
-        raise control.Problem('IP 后的端口必须与命令一致。')
-    return port, str(custom_address(parts[0]))
+        raise control.Problem('IP 后的端口必须与该域名当前配置 {} 一致。'.format(port))
+    return slot, str(custom_address(parts[0]))
 
 
 def parse_fdcheck(text):
@@ -127,24 +134,29 @@ def configuration(settings, requested_port=None):
     legacy_port = env.get('CF_PROXY_DNS_PORT', '443')
     if requested_port is not None and requested_port not in (443, 8443):
         raise control.Problem('FD 更新仅支持 443 或 8443。')
-    port_text = str(requested_port) if requested_port is not None else legacy_port
-    name = env.get('CF_PROXY_DNS_{}_NAME'.format(port_text), '')
-    if not name and port_text == legacy_port:
+    slot_text = str(requested_port) if requested_port is not None else legacy_port
+    port_text = env.get('CF_PROXY_DNS_{}_PORT'.format(slot_text), '') or slot_text
+    name = env.get('CF_PROXY_DNS_{}_NAME'.format(slot_text), '')
+    if not name and slot_text == legacy_port:
         name = env.get('CF_PROXY_DNS_NAME', '')
     name = name.lower().rstrip('.')
     if not name or name == settings.dns[2]:
         raise control.Problem('请配置独立的 CF_PROXY_DNS_NAME；原优选域名不会被修改。')
-    other = env.get('CF_PROXY_DNS_{}_NAME'.format('8443' if port_text == '443' else '443'), '')
-    if not other and port_text == '8443' and legacy_port == '443':
+    other = env.get('CF_PROXY_DNS_{}_NAME'.format('8443' if slot_text == '443' else '443'), '')
+    if not other and slot_text == '8443' and legacy_port == '443':
         other = env.get('CF_PROXY_DNS_NAME', '')
     if other and name == other.lower().rstrip('.'):
-        raise control.Problem('443 和 8443 必须使用不同的 FD 域名。')
+        raise control.Problem('两个 FD 目标必须使用不同的域名。')
     values = dict(env, CF_DNS_ENABLED='1', CF_DNS_NAME=name)
     dns = dns_update.configuration(values)
     if (not re.fullmatch(r'[1-9][0-9]{0,4}', port_text) or not 1 <= int(port_text) <= 65535
             or int(port_text) in proxy_scan.PLAINTEXT_PORTS):
         raise control.Problem('反代 DNS 端口配置不合法。')
     config = proxy_scan.Settings(dict(env, CF_PROXY_VERIFY_NODE='1'), base=control.BASE)
+    config.preferred_colo = env.get('CF_PROXY_DNS_{}_COLO'.format(slot_text), '') or preferred_colo(int(port_text))
+    if config.preferred_colo not in proxy_scan.COLOS:
+        raise control.Problem('FD 优先机房必须属于亚太机房列表。')
+    config.custom_target_ports = any(env.get('CF_PROXY_DNS_{}_PORT'.format(n)) for n in (443,8443))
     return dns, int(port_text), config
 
 
@@ -185,7 +197,8 @@ def snapshot(config, port, now=None):
                         continue
                     rows.append(dict(row))
                     seen.add(proxy_scan.key(row))
-        return sorted(rows, key=lambda r: (r['colo'] != preferred_colo(port), -r['mbps'], r['tcp_ms'], r['ip'])), data['generated_at']
+        preferred = getattr(config, 'preferred_colo', preferred_colo(port))
+        return sorted(rows, key=lambda r: (r['colo'] != preferred, -r['mbps'], r['tcp_ms'], r['ip'])), data['generated_at']
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         raise control.Problem('RAM 中没有有效的近期反代优选结果；请先运行反代优选。') from None
 
@@ -254,8 +267,8 @@ def check_fd(text, settings, public_probe=None, lock=None, sleep=None, client_fa
             config = readonly_config(config)
             targets = [(ip, port, '', config) for port in ports]
         else:
-            for port in (443,8443):
-                dns, _, config = configuration(settings, port)
+            for slot in (443,8443):
+                dns, port, config = configuration(settings, slot)
                 config = readonly_config(config)
                 client = (client_factory or control.ControlDNS)(*dns)
                 records = client.records()
@@ -292,6 +305,8 @@ def other_port_hint(ip, failed_port, config, public_probe=None):
     try:
         row = dict(ip=ip, port=other, colo='', brand='Manual')
         check_public(row, config, public_probe)
+        if getattr(config, 'custom_target_ports', False):
+            return '{} 未通过检查，{} 公开检查通过；后者不匹配此域名配置，未自动改端口或域名。'.format(failed_port, other)
         target = 'nj' if other == 8443 else 'tj'
         return ('{} 未通过检查，但 {} 公开检查通过。若客户端使用 {}，可发送 /fd{} {}:{} 更新 {}；'
                 '不会自动换端口或域名。').format(failed_port, other, other, other, ip, other, target)
@@ -303,10 +318,12 @@ def other_port_hint(ip, failed_port, config, public_probe=None):
 
 def handle(text, settings, client=None, probe=None, sleep=None, lock=None, public_probe=None,
            deadline=None, _selected=None, _config=None, _baseline=None):
-    automatic = text.strip() in ('/fd443', '/fd8443', '/usetj')
-    target_port = None
+    automatic = text.strip() in tuple(FD_SLOTS) + ('/usetj',)
+    target_port = fd_slot(text)
     custom_ip = None
-    fd = parse_fd(text)
+    dns, port, config = (_config if _config is not None else
+                         configuration(settings, target_port) if target_port else configuration(settings))
+    fd = parse_fd(text, port)
     if fd is not None:
         target_port, custom_ip = fd
         text = '/settj ' + custom_ip if custom_ip else '/usetj'
@@ -314,8 +331,7 @@ def handle(text, settings, client=None, probe=None, sleep=None, lock=None, publi
     if parsed is None:
         raise control.Problem(USAGE)
     command, arg, rank = parsed
-    dns, port, config = (_config if _config is not None else
-                         configuration(settings, target_port) if target_port else configuration(settings))
+    preferred = getattr(config, 'preferred_colo', preferred_colo(port))
     client = client or control.ControlDNS(*dns)
     if command == '/tj':
         records = client.records()
@@ -323,7 +339,7 @@ def handle(text, settings, client=None, probe=None, sleep=None, lock=None, publi
         lines += [r['type'] + ' ' + r['content'] for r in records] or ['暂无地址记录。']
         try:
             rows, timestamp = snapshot(config, port)
-            lines.append('最近优选：' + timestamp + '；同端口 {} 优先，同组按下载速度排序'.format(preferred_colo(port)))
+            lines.append('最近优选：' + timestamp + '；同端口 {} 优先，同组按下载速度排序'.format(preferred))
             for region in proxy_scan.COLOS:
                 for index, row in enumerate((r for r in rows if r['colo'] == region), 1):
                     lines.append('{} {}. {}:{} | {:.1f} Mbps | {:.0f} ms'.format(
@@ -432,7 +448,7 @@ def handle(text, settings, client=None, probe=None, sleep=None, lock=None, publi
     header = ['DNS 比较：{}（端口 {}）'.format(client.name, port),
               '规则：手动指定 FD IP，两轮公开 TLS 检查通过后更新；不验证实际节点。' if custom_ip else
               '规则：指定反代 IP，两轮节点检查通过后更新。' if command == '/settj'
-              else '规则：同端口 {0} 优先，同组按下载排名；{0} 无合格候选再选其他亚太机房，两轮节点验证通过才更新。'.format(preferred_colo(port))]
+              else '规则：同端口 {0} 优先，同组按下载排名；{0} 无合格候选再选其他亚太机房，两轮节点验证通过才更新。'.format(preferred)]
     try:
         result = control.switch(row['ip'], chosen, client, validator=validator, probe=probe_round,
                                 sleep=sleep, lock=lock, observe_before=observe_before)

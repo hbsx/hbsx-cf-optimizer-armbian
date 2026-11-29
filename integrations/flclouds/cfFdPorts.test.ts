@@ -103,6 +103,35 @@ async function main() {
         const other=await oracleDnsCommand('/fdcheck 47.76.57.98:9999',cache,fdProbe);
         assert.match(other,/47.76.57.98:9999/);assert.equal(writes,3);
         assert.match(await oracleDnsCommand('/fdscan',cache),/N1/);assert.equal(writes,3);
+        // Domain slots are independent of their actual connection ports.
+        const savedPort=process.env.CF_PROXY_RESCUE_8443_PORT;
+        const savedIps=process.env.CF_PROXY_RESCUE_8443_IPS;
+        try {
+            process.env.CF_PROXY_RESCUE_8443_PORT='443';
+            process.env.CF_PROXY_RESCUE_8443_IPS=env.CF_PROXY_RESCUE_IPS;
+            const remapped=new CandidateCache(process.env,()=>Date.parse(stamp));
+            remapped.replace({fd:{ip:'39.105.108.60',port:443,generated_at:stamp},
+                fd8443:{ip:'39.105.24.90',port:443,generated_at:stamp}});
+            assert.equal(proxyRescueConfiguration(process.env,8443).port,'443');
+            assert.equal(normalizeDnsCommand('/fd8443 82.110.234.167:443'),'/fd8443 82.110.234.167');
+            assert.equal(normalizeDnsCommand('/fd8443 82.110.234.167:8443'),'/invalid');
+            await oracleDnsCommand('/fd8443',remapped);
+            assert.equal(records['nj.example.com'][0].content,'39.105.24.90');
+            assert.equal(records['tj.example.com'][0].content,'39.105.108.60');
+            checked.length=0;
+            await oracleDnsCommand('/fd8443 82.110.234.167:443',remapped,fdProbe);
+            assert.deepEqual(checked,[443,443]);
+            checked.length=0;
+            const current443=await oracleDnsCommand('/fdcheck',remapped,fdProbe);
+            assert.match(current443,/82.110.234.167:443/);
+            assert.deepEqual(checked,[443,443,443,443]);
+            remapped.replace({fd8443:{ip:'39.105.24.90',port:8443,generated_at:stamp}});
+            assert.throws(()=>remapped.get('fd8443'));
+        } finally {
+            if(savedPort===undefined)delete process.env.CF_PROXY_RESCUE_8443_PORT;
+            else process.env.CF_PROXY_RESCUE_8443_PORT=savedPort;
+            process.env.CF_PROXY_RESCUE_8443_IPS=savedIps;
+        }
     } finally {globalThis.fetch=original;}
     let reads=0,backups=0;
     const normal=async()=>({state:'uncertain' as const,reply:'unknown'});

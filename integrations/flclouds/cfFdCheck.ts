@@ -89,7 +89,9 @@ export async function checkBeforeFdWrite(ip: string, port: 443 | 8443, probe: Fd
         try {
             const sample = await probe(ip,other);
             if (/^[A-Z]{3}$/.test(sample.colo)) {
-                hint = `${other} 公开检查通过；若客户端使用 ${other}，可发送 /fd${other} ${ip}:${other} 更新 ${other === 443 ? 'tj' : 'nj'}。不会自动改端口或域名。`;
+                hint = process.env.CF_PROXY_RESCUE_8443_PORT === '443'
+                    ? `${other} 公开检查通过，但不匹配 tj/nj 当前 443 配置，不会自动改端口或域名。`
+                    : `${other} 公开检查通过；若客户端使用 ${other}，可发送 /fd${other} ${ip}:${other} 更新 ${other === 443 ? 'tj' : 'nj'}。不会自动改端口或域名。`;
             }
         } catch (otherError) {
             if (otherError instanceof FdCheckProblem && otherError.limited) throw otherError;

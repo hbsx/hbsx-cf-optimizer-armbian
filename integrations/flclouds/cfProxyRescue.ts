@@ -3,11 +3,12 @@ import { CloudflareRescue, rescueSwitch, RescueProblem } from './cfDnsRescue.js'
 
 export function proxyRescueConfiguration(env: NodeJS.ProcessEnv = process.env, requestedPort?: 443 | 8443) {
     const legacyPort = env.CF_PROXY_RESCUE_PORT || '443';
-    const port = requestedPort === undefined ? legacyPort : String(requestedPort);
-    const name = (env[`CF_PROXY_RESCUE_${port}_NAME`] || (port === legacyPort ? env.CF_PROXY_RESCUE_NAME : '') || '').toLowerCase().replace(/\.$/, '');
+    const slot = requestedPort === undefined ? legacyPort : String(requestedPort);
+    const port = env[`CF_PROXY_RESCUE_${slot}_PORT`] || slot;
+    const name = (env[`CF_PROXY_RESCUE_${slot}_NAME`] || (slot === legacyPort ? env.CF_PROXY_RESCUE_NAME : '') || '').toLowerCase().replace(/\.$/, '');
     const original = (env.CF_DNS_RESCUE_NAME || '').toLowerCase().replace(/\.$/, '');
-    const ips = [...new Set((env[`CF_PROXY_RESCUE_${port}_IPS`] || (port === legacyPort ? env.CF_PROXY_RESCUE_IPS : '') || '').split(',').map(x => x.trim()).filter(Boolean))];
-    const otherPort = port === '443' ? '8443' : '443';
+    const ips = [...new Set((env[`CF_PROXY_RESCUE_${slot}_IPS`] || (slot === legacyPort ? env.CF_PROXY_RESCUE_IPS : '') || '').split(',').map(x => x.trim()).filter(Boolean))];
+    const otherPort = slot === '443' ? '8443' : '443';
     const otherName = (env[`CF_PROXY_RESCUE_${otherPort}_NAME`] || (legacyPort === otherPort ? env.CF_PROXY_RESCUE_NAME : '') || '').toLowerCase().replace(/\.$/, '');
     if (env.CF_PROXY_RESCUE_ENABLED !== '1' || !name || name === original || !original
         || name === otherName || !/^[1-9][0-9]{0,4}$/.test(port) || Number(port) > 65535

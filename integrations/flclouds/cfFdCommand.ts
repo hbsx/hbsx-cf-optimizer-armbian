@@ -17,16 +17,17 @@ export function customFdAddress(value: string): string {
 
 // Bare commands select the measured winner; an explicit address authorizes only
 // this one DNS change. It never enlarges a scanner/cache/rescue allowlist.
-export function parseFdCommand(command: string): { port: 443 | 8443; ip?: string } | null {
-    const match = command.match(/^\/fd(443|8443)(?:\s+([^\s]+))?$/);
+export function parseFdCommand(command: string, env: NodeJS.ProcessEnv = process.env): { port: 443 | 8443; ip?: string } | null {
+    const match = command.match(/^\/fd(443|8443|tj|nj)(?:\s+([^\s]+))?$/);
     if (!match) return null;
-    const port = Number(match[1]) as 443 | 8443;
-    if (!match[2]) return { port };
+    const slot = match[1] === 'nj' || match[1] === '8443' ? 8443 : 443;
+    const port = fdCheckPort(env[`CF_PROXY_RESCUE_${slot}_PORT`] || slot);
+    if (!match[2]) return { port: slot };
     const parts = match[2].split(':');
     if (parts.length > 2 || parts.length === 2 && parts[1] !== String(port)) {
-        throw new RescueProblem('IP 后的端口必须与命令一致：/fd443 IP:443 或 /fd8443 IP:8443。');
+        throw new RescueProblem(`IP 后的端口必须与该域名当前配置 ${port} 一致。`);
     }
-    return { port, ip: customFdAddress(parts[0]) };
+    return { port: slot, ip: customFdAddress(parts[0]) };
 }
 
 export function fdCheckPort(value: string | number): number {

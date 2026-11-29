@@ -108,6 +108,17 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(payload['fd']['port'],443);self.assertEqual(payload['fd8443']['port'],8443)
         self.assertNotEqual(payload['fd']['ip'],payload['fd8443']['ip'])
 
+    def test_dual_domains_publish_distinct_winners_even_with_same_actual_port(self):
+        settings=SimpleNamespace(runtime=Path('not-present'))
+        def config(settings,slot):return ('token','zone','fd.example.com'),443,slot
+        def rows(config,port,now):
+            self.assertEqual(port,443)
+            return [dict(ip='8.134.67.173' if config==443 else '8.216.106.207')],'2026-11-29T18:07:10+08:00'
+        with patch.object(bridge.proxy_control,'configuration',side_effect=config),patch.object(bridge.proxy_control,'snapshot',side_effect=rows):
+            payload=bridge.snapshot_payload(settings,1000)
+        self.assertEqual(payload['fd']['port'],443);self.assertEqual(payload['fd8443']['port'],443)
+        self.assertEqual(payload['fd']['ip'],'8.134.67.173');self.assertEqual(payload['fd8443']['ip'],'8.216.106.207')
+
     def test_custom_8443_routes_to_nj_and_expiration_guards_writes(self):
         def cfg(settings,port):return ('token','zone','nj.example.com'),port,'config'
         def handle(command,settings,client,deadline=None):
