@@ -43,6 +43,7 @@ SOURCES = (
     ('mileet', 'https://cf.mileet.com/api/export?format=csv&limit=5000', 'mileet'),
 )
 SOURCE_LIMIT = 24 * 1024 * 1024
+RESERVE_LIMIT = 1024
 # Exclude conventional HTTP ports even when an upstream source labels them TLS.
 PLAINTEXT_PORTS = frozenset((80, 8080, 8880, 2052, 2082, 2086, 2095))
 BRANDS = (
@@ -176,8 +177,8 @@ def cidr_rows(text):
         raise Problem('反代网段候选文件缺少必要字段。')
     rows = {}
     for index, row in enumerate(reader):
-        if index >= 512:
-            raise Problem('反代网段候选最多允许 512 条。')
+        if index >= RESERVE_LIMIT:
+            raise Problem('反代网段候选最多允许 {} 条。'.format(RESERVE_LIMIT))
         try:
             network = ipaddress.IPv4Network(row['cidr'], strict=True)
             if (network.prefixlen != 24 or not network.is_global or network.is_multicast
@@ -275,7 +276,7 @@ class Settings:
             text = (base / 'proxy-public-candidates.csv').read_text(encoding='utf-8')
             if len(text) > 65536:
                 raise Problem('本机公开候选文件过大。')
-            self.public_seeds = seed_rows(text, allow_empty=True, limit=512)
+            self.public_seeds = seed_rows(text, allow_empty=True, limit=RESERVE_LIMIT)
         except FileNotFoundError:
             self.public_seeds = []
         except OSError:

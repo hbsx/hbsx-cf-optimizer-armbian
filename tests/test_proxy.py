@@ -53,13 +53,27 @@ class ProxyTests(unittest.TestCase):
             with self.assertRaises(proxy.Problem):proxy.fetch_pool(settings)
 
     def test_larger_public_reserve_does_not_expand_formal_private_permission(self):
-        text='ip,port,colo,provider\n'+''.join('43.155.{}.{} ,443,NRT,Tencent\n'.format(i//250,i%250+1).replace(' ','') for i in range(300))
+        text='ip,port,colo,provider\n'+''.join('43.155.{}.{} ,443,NRT,Tencent\n'.format(i//250,i%250+1).replace(' ','') for i in range(600))
         with self.assertRaises(proxy.Problem):proxy.seed_rows(text)
         with tempfile.TemporaryDirectory() as directory:
             (Path(directory)/'proxy-public-candidates.csv').write_text(text)
             cfg=self.settings(directory)
-            self.assertEqual(len(cfg.public_seeds),300)
+            self.assertEqual(len(cfg.public_seeds),600)
             self.assertEqual(len(cfg.allowed_nodes),3)
+
+    def test_public_reserve_still_rejects_over_capacity(self):
+        text='ip,port,colo,provider\n'+''.join('43.155.{}.{},443,HKG,Tencent\n'.format(i//250,i%250+1) for i in range(1025))
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory)/'proxy-public-candidates.csv').write_text(text)
+            with self.assertRaises(proxy.Problem):self.settings(directory)
+
+    def test_expanded_subnet_capacity_retains_runtime_budget_and_upper_bound(self):
+        lines=['43.{}.{:d}.0/24,443,HKG,Tencent\n'.format(150+i//250,i%250) for i in range(1025)]
+        header='cidr,port,colo,provider\n'
+        ranges=proxy.cidr_rows(header+''.join(lines[:1024]))
+        self.assertEqual(len(ranges),1024)
+        self.assertEqual(len(proxy.sample_cidrs(ranges,16,cycle=0)),128*16)
+        with self.assertRaises(proxy.Problem):proxy.cidr_rows(header+''.join(lines))
 
     def test_large_subnet_reserve_rotates_bounded_work_and_all_host_offsets(self):
         text='cidr,port,colo,provider\n'+''.join('43.{}.{}.0/24,443,NRT,Tencent\n'.format(150+i//250,i%250) for i in range(300))
