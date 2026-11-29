@@ -148,6 +148,10 @@ def configuration(settings, requested_port=None):
     return dns, int(port_text), config
 
 
+def preferred_colo(port):
+    return 'HKG' if port == 8443 else 'NRT'
+
+
 def snapshot(config, port, now=None):
     path = config.output / 'best-proxy-ips.json'
     try:
@@ -181,7 +185,7 @@ def snapshot(config, port, now=None):
                         continue
                     rows.append(dict(row))
                     seen.add(proxy_scan.key(row))
-        return sorted(rows, key=lambda r: (r['colo'] != 'NRT', -r['mbps'], r['tcp_ms'], r['ip'])), data['generated_at']
+        return sorted(rows, key=lambda r: (r['colo'] != preferred_colo(port), -r['mbps'], r['tcp_ms'], r['ip'])), data['generated_at']
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         raise control.Problem('RAM 中没有有效的近期反代优选结果；请先运行反代优选。') from None
 
@@ -319,7 +323,7 @@ def handle(text, settings, client=None, probe=None, sleep=None, lock=None, publi
         lines += [r['type'] + ' ' + r['content'] for r in records] or ['暂无地址记录。']
         try:
             rows, timestamp = snapshot(config, port)
-            lines.append('最近优选：' + timestamp + '；同端口 NRT 优先，同组按下载速度排序')
+            lines.append('最近优选：' + timestamp + '；同端口 {} 优先，同组按下载速度排序'.format(preferred_colo(port)))
             for region in proxy_scan.COLOS:
                 for index, row in enumerate((r for r in rows if r['colo'] == region), 1):
                     lines.append('{} {}. {}:{} | {:.1f} Mbps | {:.0f} ms'.format(
@@ -428,7 +432,7 @@ def handle(text, settings, client=None, probe=None, sleep=None, lock=None, publi
     header = ['DNS 比较：{}（端口 {}）'.format(client.name, port),
               '规则：手动指定 FD IP，两轮公开 TLS 检查通过后更新；不验证实际节点。' if custom_ip else
               '规则：指定反代 IP，两轮节点检查通过后更新。' if command == '/settj'
-              else '规则：同端口 NRT 优先，同组按下载排名；NRT 无合格候选再选其他亚太机房，两轮节点验证通过才更新。']
+              else '规则：同端口 {0} 优先，同组按下载排名；{0} 无合格候选再选其他亚太机房，两轮节点验证通过才更新。'.format(preferred_colo(port))]
     try:
         result = control.switch(row['ip'], chosen, client, validator=validator, probe=probe_round,
                                 sleep=sleep, lock=lock, observe_before=observe_before)

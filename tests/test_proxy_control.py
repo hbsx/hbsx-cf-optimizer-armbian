@@ -138,6 +138,42 @@ class ProxyControlTests(unittest.TestCase):
         client=Client();self.call('/usetj HKG 1',client)
         self.assertEqual(client.rows[0]['content'],self.row['ip'])
 
+    def hkg_8443_candidates(self):
+        first=dict(self.row,ip='39.109.110.11',port=8443,colo='HKG',mbps=40)
+        second=dict(first,ip='119.45.182.44',mbps=20)
+        nrt=dict(first,ip='139.227.76.161',colo='NRT',mbps=100)
+        self.config.allowed_nodes=frozenset(pc.proxy_scan.key(r) for r in [first,second,nrt])
+        self.write_snapshot(regions={'HKG':[second,first],'NRT':[nrt]})
+        return first,second,nrt
+
+    def test_8443_prefers_hkg_over_faster_nrt_and_sorts_hkg_by_download(self):
+        first,second,nrt=self.hkg_8443_candidates()
+        self.assertEqual(pc.snapshot(self.config,8443)[0],[first,second,nrt])
+        client=Client();probe=Mock(return_value=20)
+        with patch.object(pc,'configuration',return_value=(('token','zone',client.name),8443,self.config)):
+            answer=self.call('/fd8443',client,probe)
+        self.assertEqual(client.rows[0]['content'],first['ip'])
+        self.assertEqual([c.args[0]['ip'] for c in probe.call_args_list],[first['ip'],first['ip']])
+        self.assertIn('HKG 优先',answer)
+
+    def test_8443_failed_hkg_candidates_fall_back_to_nrt(self):
+        first,second,nrt=self.hkg_8443_candidates()
+        client=Client();probe=Mock(side_effect=[pc.CandidateFailed('offline'),
+            pc.CandidateFailed('offline'),20,21])
+        with patch.object(pc,'configuration',return_value=(('token','zone',client.name),8443,self.config)):
+            self.call('/fd8443',client,probe)
+        self.assertEqual(client.rows[0]['content'],nrt['ip'])
+        self.assertEqual([c.args[0]['ip'] for c in probe.call_args_list],
+                         [first['ip'],second['ip'],nrt['ip'],nrt['ip']])
+        self.assertEqual(len(client.writes),1)
+
+    def test_8443_explicit_nrt_still_overrides_hkg_preference(self):
+        _,_,nrt=self.hkg_8443_candidates()
+        client=Client()
+        with patch.object(pc,'configuration',return_value=(('token','zone',client.name),8443,self.config)):
+            self.call('/usetj NRT 1',client)
+        self.assertEqual(client.rows[0]['content'],nrt['ip'])
+
     def test_switch_targets_separate_hostname_and_rechecks_twice(self):
         c, probe = Client(), Mock(return_value=20)
         answer = self.call('/usetj HKG 1', c, probe)
