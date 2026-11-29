@@ -556,7 +556,7 @@ def report_text(settings, selected, pending, notes, total, tested):
         for row in pending:
             lines.append('{} {}:{} ({})'.format(row['colo'], row['ip'], row['port'], row['brand']))
     lines.extend(['', 'TCP 为到入口的延迟；下载为 CF 短测。',
-                  'DNS 仅使用配置端口；其他端口需同步修改客户端端口。' if settings.control_env.get('CF_PROXY_DNS_AUTO_ENABLED') == '1'
+                  'DNS 分别使用已配置的 443/8443 同端口候选；其他端口需同步修改客户端端口。' if settings.control_env.get('CF_PROXY_DNS_AUTO_ENABLED') == '1'
                   else '保留地址和端口；未启用反代 DNS 自动更新。'])
     lines.extend(notes)
     return '\n'.join(lines)[:3900]

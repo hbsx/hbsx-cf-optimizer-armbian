@@ -332,11 +332,13 @@ class ProxyTests(unittest.TestCase):
                 probe=lambda row,**_:dict(ok=True,colo=row['colo'],tcp_ms=30,ready_ms=100,mbps=50))
             def update(cfg,payload):
                 self.assertEqual(json.loads((Path(directory)/'best-proxy-ips.json').read_text()),payload)
-                return 'DNS_UPDATE_RESULT'
+                return 'FD 443 · tj.example.com\n第 2 轮：通过\nDNS_UPDATE_RESULT\nFD 8443 · nj.example.com\n第 2 轮：通过\nDNS_UPDATE_NJ'
             with patch.object(proxy_control,'auto_after_scan',side_effect=update) as auto,patch('builtins.print'):
                 proxy.scan(settings,fake)
             auto.assert_called_once()
             self.assertIn('DNS_UPDATE_RESULT',(Path(directory)/'report.txt').read_text(encoding='utf-8'))
+            self.assertIn('FD 8443 · nj.example.com',(Path(directory)/'report.txt').read_text(encoding='utf-8'))
+            self.assertIn('DNS_UPDATE_NJ',(Path(directory)/'report.txt').read_text(encoding='utf-8'))
             self.assertNotIn('本模式不修改 DNS',(Path(directory)/'report.txt').read_text(encoding='utf-8'))
 
     def test_private_node_budget_is_global_across_regions(self):

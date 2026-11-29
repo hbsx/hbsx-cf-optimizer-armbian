@@ -417,19 +417,24 @@ def handle(text, settings, client=None, probe=None, sleep=None, lock=None, publi
             old_delay, old_ip = min(old_samples)
             old = '旧最快 {} {:.2f} ms'.format(old_ip, old_delay)
         else:
-            old = '旧 IP 未取得有效 TCP 延迟（不通或不在允许列表）'
+            addresses = [r['content'] for r in old_records if r['type'] == 'A']
+            if addresses and all((ip, port) not in config.allowed_nodes for ip in addresses):
+                old = '旧 IP 未在节点验证名单，未测延迟（不代表不通）'
+            else:
+                old = '旧 IP 未取得有效 TCP 延迟（未确认故障）'
         rounds.append('第 {} 轮：{}；新 {} {:.2f} ms；{}检查通过。'.format(
             index, old, row['ip'], delay, '公开 TLS ' if custom_ip else '节点'))
         return delay
     header = ['DNS 比较：{}（端口 {}）'.format(client.name, port),
               '规则：手动指定 FD IP，两轮公开 TLS 检查通过后更新；不验证实际节点。' if custom_ip else
               '规则：指定反代 IP，两轮节点检查通过后更新。' if command == '/settj'
-              else '规则：按最近同端口优选排名依次检查，采用第一个两轮节点验证通过的候选。']
+              else '规则：按最近同端口下载排名，采用第一个两轮节点验证通过的候选；旧 IP 可通也可能更换。']
     try:
         result = control.switch(row['ip'], chosen, client, validator=validator, probe=probe_round,
                                 sleep=sleep, lock=lock, observe_before=observe_before)
     except control.Problem as error:
-        kind = CandidateFailed if isinstance(error, CandidateFailed) else control.Problem
+        kind = (CheckLimited if isinstance(error, CheckLimited) else
+                CandidateFailed if isinstance(error, CandidateFailed) else control.Problem)
         raise kind('\n'.join(header + rounds + [str(error)])) from None
     if custom_ip:
         result = result.replace('节点检查', '公开 TLS 检查')
@@ -458,7 +463,8 @@ def scan_update_lock():
             yield
 
 
-def auto_after_scan(scan_settings, payload, client=None, probe=None, sleep=None, lock=None):
+def auto_after_scan(scan_settings, payload, client=None, probe=None, sleep=None, lock=None,
+                    client_factory=None):
     """Only called after this scan successfully replaces its RAM snapshot."""
     env = scan_settings.control_env
     if env.get('CF_PROXY_DNS_AUTO_ENABLED', '0') == '0':
@@ -467,14 +473,52 @@ def auto_after_scan(scan_settings, payload, client=None, probe=None, sleep=None,
         return '反代 DNS：CF_PROXY_DNS_AUTO_ENABLED 必须为 0 或 1，未修改。'
     try:
         settings = control.Settings(dict(env, CF_TG_CONTROL_ENABLED='1'))
+        targets = []
+        legacy = env.get('CF_PROXY_DNS_PORT', '443')
+        for port in (443, 8443):
+            name = env.get('CF_PROXY_DNS_{}_NAME'.format(port), '')
+            if not name and str(port) == legacy:
+                name = env.get('CF_PROXY_DNS_NAME', '')
+            if name:
+                targets.append(('/fd{}'.format(port), port))
+        # Keep legacy single-domain installations, including other TLS ports.
+        if not targets:
+            targets = [('/usetj', None)]
+        results = []
         with (lock or scan_update_lock)():
             # A previous or concurrently replaced snapshot is never this run's result.
             path = settings.runtime / 'best-proxy-ips.json'
-            if path.stat().st_size > 65536 or json.loads(path.read_text(encoding='utf-8')) != payload:
-                raise control.Problem('本轮优选快照已变化，未提交 DNS 更新。')
-            result = handle('/usetj', settings, client=client, probe=probe,
-                            sleep=sleep, lock=contextlib.nullcontext)
-        return '反代 DNS 自动更新：\n' + result
+            stopped = None
+            for command, port in targets:
+                label = 'FD {}'.format(port) if port is not None else 'FD'
+                try:
+                    dns, actual_port, config = configuration(settings, port)
+                    label = 'FD {} · {}'.format(actual_port, dns[2])
+                    if stopped:
+                        result = stopped
+                    elif path.stat().st_size > 65536 or json.loads(path.read_text(encoding='utf-8')) != payload:
+                        stopped = result = '本轮优选快照已变化，停止其余更新；已完成的结果见各域名。'
+                    else:
+                        target_client = client_factory(*dns) if client_factory else client
+                        if target_client is not None and target_client.name != dns[2]:
+                            raise control.Problem('DNS 客户端域名不匹配，未修改。')
+                        result = handle(command, settings, client=target_client, probe=probe,
+                                        sleep=sleep, lock=contextlib.nullcontext,
+                                        _config=(dns, actual_port, config))
+                        if '⚠' in result:
+                            stopped = '前一域名更新结果未确认，停止其余更新；请 /dns 查询。'
+                except CheckLimited as error:
+                    stopped = result = str(error)
+                except (control.Problem, dns_update.DNSProblem) as error:
+                    result = str(error)
+                except Exception:
+                    stopped = result = '自动更新结果未确认，停止其余更新；请 /dns 查询，不会自动重试。'
+                # Keep both domain summaries ahead of rankings in the 3900-char TG report.
+                # Long failed-candidate detail is omitted before the final rounds/outcome.
+                if len(result) > 1000:
+                    result = '（前部候选检查详情已省略）\n' + result[-970:]
+                results.append(label + '\n' + result)
+        return 'FD DNS 自动更新：\n' + '\n\n'.join(results)
     except (control.Problem, dns_update.DNSProblem) as e:
         return '反代 DNS 自动更新：' + str(e)
     except Exception:

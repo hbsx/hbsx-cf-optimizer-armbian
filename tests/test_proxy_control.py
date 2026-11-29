@@ -402,6 +402,97 @@ class ProxyControlTests(unittest.TestCase):
             self.assertIn('未启用',pc.auto_after_scan(scan,payload,c))
             create.assert_not_called()
 
+    def dual_auto(self, probe=None, rows=None, clients=None):
+        row8443 = dict(self.row, ip='166.88.14.71', port=8443, mbps=80)
+        self.config.allowed_nodes = frozenset([(self.row['ip'],443),(row8443['ip'],8443)])
+        self.write_snapshot(regions={'HKG': rows if rows is not None else [self.row,row8443]})
+        self.settings.runtime = self.config.output
+        payload = json.loads((self.config.output/'best-proxy-ips.json').read_text())
+        scan = SimpleNamespace(control_env=dict(CF_PROXY_DNS_AUTO_ENABLED='1',
+            CF_PROXY_DNS_443_NAME='tj.example.com',CF_PROXY_DNS_8443_NAME='nj.example.com'))
+        if clients is None:
+            clients = {443:Client(),8443:Client()}
+            clients[8443].name = 'nj.example.com'
+            for record in clients[8443].rows: record['name'] = clients[8443].name
+        def configuration(settings, port=None):
+            return ('token','zone',clients[port].name),port,self.config
+        def factory(token, zone, name):
+            return next(c for c in clients.values() if c.name == name)
+        with patch.object(control,'Settings',return_value=self.settings), \
+                patch.object(pc,'configuration',side_effect=configuration):
+            answer = pc.auto_after_scan(scan,payload,probe=probe or Mock(return_value=20),
+                sleep=lambda _:None,lock=contextlib.nullcontext,client_factory=factory)
+        return answer,clients
+
+    def test_auto_updates_both_domains_using_only_their_own_ports(self):
+        probe = Mock(return_value=20)
+        answer,clients = self.dual_auto(probe)
+        self.assertEqual(clients[443].rows[0]['content'],self.row['ip'])
+        self.assertEqual(clients[8443].rows[0]['content'],'166.88.14.71')
+        self.assertEqual([c.args[0]['port'] for c in probe.call_args_list],[443,443,8443,8443])
+        self.assertEqual([len(c.writes) for c in clients.values()],[1,1])
+        self.assertIn('FD 443 · tj.example.com',answer)
+        self.assertIn('FD 8443 · nj.example.com',answer)
+        self.assertEqual(answer.count('第 2 轮'),2)
+        self.assertIn('未测延迟（不代表不通）',answer)
+        self.assertNotIn('不通或不在允许列表',answer)
+
+    def test_auto_443_probe_failure_does_not_skip_8443(self):
+        probe = Mock(side_effect=[pc.CandidateFailed('offline'),20,21])
+        answer,clients = self.dual_auto(probe)
+        self.assertEqual([len(c.writes) for c in clients.values()],[0,1])
+        self.assertIn('均未通过两轮验证',answer)
+        self.assertIn('nj.example.com 已切换',answer)
+
+    def test_auto_no_8443_result_reports_it_without_reusing_443(self):
+        answer,clients = self.dual_auto(rows=[self.row])
+        self.assertEqual([len(c.writes) for c in clients.values()],[1,0])
+        self.assertIn('FD 8443 · nj.example.com',answer)
+        self.assertIn('没有可检查的同端口候选',answer)
+
+    def test_auto_rate_limit_stops_all_remaining_targets(self):
+        probe = Mock(side_effect=pc.CheckLimited('公开检测返回限流'))
+        answer,clients = self.dual_auto(probe)
+        self.assertEqual(probe.call_count,1)
+        self.assertFalse(any(c.writes for c in clients.values()))
+        self.assertIn('FD 8443 · nj.example.com',answer)
+        self.assertEqual(answer.count('公开检测返回限流'),2)
+
+    def test_auto_uncertain_write_is_not_retried_on_other_domain(self):
+        clients={443:Client(),8443:Client()}
+        clients[8443].name='nj.example.com'
+        clients[443].request=Mock(side_effect=pc.dns_update.DNSProblem('failed'))
+        probe=Mock(return_value=20)
+        answer,clients=self.dual_auto(probe,clients=clients)
+        self.assertEqual(probe.call_count,2)
+        self.assertFalse(clients[8443].writes)
+        clients[443].request.assert_called_once()
+        self.assertIn('停止其余更新',answer)
+
+    def test_auto_snapshot_replaced_between_targets_preserves_first_result(self):
+        clients={443:Client(),8443:Client()}
+        clients[8443].name='nj.example.com'
+        original=clients[443].request
+        def write_and_replace(*args):
+            original(*args)
+            self.write_snapshot(generated_at='replaced')
+        clients[443].request=write_and_replace
+        answer,clients=self.dual_auto(clients=clients)
+        self.assertEqual([len(c.writes) for c in clients.values()],[1,0])
+        self.assertIn('tj.example.com 已切换',answer)
+        self.assertIn('快照已变化',answer)
+
+    def test_auto_long_failure_detail_keeps_both_domain_summaries(self):
+        def handle(command,*args,**kwargs):
+            return 'DETAIL'*600+'\n第 1 轮：正常\n第 2 轮：正常\nUPDATED '+command
+        with patch.object(pc,'handle',side_effect=handle):
+            answer,_=self.dual_auto()
+        self.assertLess(len(answer),2200)
+        self.assertIn('FD 443 · tj.example.com',answer)
+        self.assertIn('FD 8443 · nj.example.com',answer)
+        self.assertIn('UPDATED /fd443',answer)
+        self.assertIn('UPDATED /fd8443',answer)
+
     def test_inherited_lock_is_reused_without_unlocking_parent(self):
         import stat
         info=SimpleNamespace(st_mode=stat.S_IFREG,st_dev=1,st_ino=2)
