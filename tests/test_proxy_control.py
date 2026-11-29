@@ -99,6 +99,45 @@ class ProxyControlTests(unittest.TestCase):
         self.assertEqual(client.rows[0]['content'],self.row['ip'])
         self.assertTrue(all(c.args[0]['port']==443 for c in probe.call_args_list))
 
+    def nrt_candidates(self):
+        first=dict(self.row,ip='43.153.189.116',colo='NRT',mbps=50)
+        second=dict(first,ip='8.216.106.207',mbps=30)
+        self.config.allowed_nodes=frozenset(pc.proxy_scan.key(r) for r in [self.row,first,second])
+        self.write_snapshot(regions={'HKG':[self.row],'NRT':[second,first]})
+        return first,second
+
+    def test_nrt_precedes_faster_other_regions_and_keeps_its_download_ranking(self):
+        first,second=self.nrt_candidates()
+        self.assertEqual(pc.snapshot(self.config,443)[0],[first,second,self.row])
+        client=Client();probe=Mock(return_value=20)
+        result=self.call('/fd443',client,probe)
+        self.assertEqual(client.rows[0]['content'],first['ip'])
+        self.assertEqual([c.args[0]['ip'] for c in probe.call_args_list],[first['ip'],first['ip']])
+        self.assertIn('NRT 优先',result)
+
+    def test_failed_nrt_candidates_fall_back_to_other_apac_regions(self):
+        first,second=self.nrt_candidates()
+        client=Client();probe=Mock(side_effect=[pc.CandidateFailed('offline'),
+            pc.CandidateFailed('offline'),20,21])
+        self.call('/fd443',client,probe)
+        self.assertEqual(client.rows[0]['content'],self.row['ip'])
+        self.assertEqual([c.args[0]['ip'] for c in probe.call_args_list],
+                         [first['ip'],second['ip'],self.row['ip'],self.row['ip']])
+        self.assertEqual(len(client.writes),1)
+
+    def test_nrt_priority_never_uses_a_different_port(self):
+        first,_=self.nrt_candidates()
+        other=dict(first,port=8443)
+        self.config.allowed_nodes=frozenset([(self.row['ip'],443),(other['ip'],8443)])
+        self.write_snapshot(regions={'HKG':[self.row],'NRT':[other]})
+        client=Client();self.call('/fd443',client)
+        self.assertEqual(client.rows[0]['content'],self.row['ip'])
+
+    def test_explicit_region_still_overrides_nrt_preference(self):
+        self.nrt_candidates()
+        client=Client();self.call('/usetj HKG 1',client)
+        self.assertEqual(client.rows[0]['content'],self.row['ip'])
+
     def test_switch_targets_separate_hostname_and_rechecks_twice(self):
         c, probe = Client(), Mock(return_value=20)
         answer = self.call('/usetj HKG 1', c, probe)
