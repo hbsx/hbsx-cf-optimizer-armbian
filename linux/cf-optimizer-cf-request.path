@@ -1,0 +1,9 @@
+[Unit]
+Description=Watch owner-authorized RAM requests for manual official CF selection
+
+[Path]
+PathExists=/run/cf-optimizer-bridge/cfscan.request
+Unit=cf-optimizer-cf-request.service
+
+[Install]
+WantedBy=multi-user.target

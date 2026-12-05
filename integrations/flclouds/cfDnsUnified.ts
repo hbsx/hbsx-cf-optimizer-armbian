@@ -75,6 +75,7 @@ export async function oracleDnsCommand(command: string, cache: CandidateCache, f
     }
     if (command.startsWith('/fdcheck ')) return fdCheckCommand(command, fdProbe);
     if (command === '/fdscan') return '手动 FD 优选只能由 N1 执行。N1 当前未连接，未启动扫描。';
+    if (command === '/cfscan') return '手动 CF 官方优选只能由 N1 执行。N1 当前未连接，未启动扫描。';
     if (command === '/dns' || command === '/tj') {
         const queries = command === '/tj' ? ['fd', 'fd8443'] : ['cf', 'fd', 'fd8443'];
         const replies = await Promise.all(queries.map(async kind => {
@@ -123,7 +124,7 @@ export async function runPreferred(command: string, normal: () => Promise<N1Resu
         if (result.state === 'uncertain') return 'N1 端口检测结果尚未确认，本次仅检测、未修改 DNS；请稍后重试 /fdcheck 或 /fdcheck IP:端口。';
         return result.reply;
     }
-    if (command === '/fdscan') {
+    if (command === '/fdscan' || command === '/cfscan') {
         if (result.state === 'unavailable') return backup();
         if (result.state === 'uncertain') return 'N1 的优选启动结果尚未确认，未重复提交。请等待原机器人推送结果后再检查。';
         return result.reply;

@@ -34,3 +34,29 @@ class ManualScanTests(unittest.TestCase):
             with self.assertRaises(manual.control.Problem):
                 manual.request_scan(200,request=path,runner=missing,now=lambda:100)
             self.assertFalse(path.exists())
+
+    def test_cf_request_uses_its_fixed_dispatcher_and_empty_marker(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path=Path(folder)/'cfscan.request'
+            def runner(args,**kwargs):
+                active=args[-1]=='cf-optimizer-cf-request.path'
+                return SimpleNamespace(returncode=0 if active else 3,stdout='active\n' if active else 'inactive\n')
+            reply=manual.request_scan(200,request=path,runner=runner,now=lambda:100,kind='cf')
+            self.assertIn('CF 官方',reply);self.assertEqual(path.read_bytes(),b'')
+            self.assertIn('未重复',manual.request_scan(200,request=path,runner=runner,now=lambda:100,kind='cf'))
+
+    def test_running_official_scan_blocks_both_manual_types(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path=Path(folder)/'request'
+            def runner(args,**kwargs):
+                active=args[-1]=='cf-optimizer-official.service'
+                return SimpleNamespace(returncode=0 if active else 3,stdout='activating\n' if active else 'inactive\n')
+            for kind in ['cf','fd']:
+                self.assertIn('已有优选',manual.request_scan(200,request=path,runner=runner,now=lambda:100,kind=kind))
+            self.assertFalse(path.exists())
+
+    def test_unknown_scan_kind_is_rejected_before_service_or_file_access(self):
+        runner=Mock()
+        with self.assertRaises(manual.control.Problem):
+            manual.request_scan(200,runner=runner,kind='other')
+        runner.assert_not_called()

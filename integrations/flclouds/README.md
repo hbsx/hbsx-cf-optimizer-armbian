@@ -99,3 +99,5 @@ N1 worker 测试在 `python -m unittest discover -s tests` 中，使用模拟客
 FD 同步给甲骨文的缓存第一名也采用 tj 使用 443 优先 HKG、nj 使用 443 优先 NRT 的顺序；明确指定 IP、机房或名次的命令继续遵循明确参数。
 
 两个 FD 域名现在实际均使用 443：`/fd443` 更新 tj，优先 HKG；`/fd8443` 更新 nj，优先 NRT。保留命令名称，名称中的 8443 不再代表 nj 的实际端口。手动指定请使用 `/fd8443 IP:443`，填 `IP:8443` 会拒绝，不修改 DNS。私有配置中设置 `CF_PROXY_DNS_443_PORT=443`、`CF_PROXY_DNS_8443_PORT=443`、`CF_PROXY_DNS_443_COLO=HKG`、`CF_PROXY_DNS_8443_COLO=NRT`；原 443/8443 配置键分别标识 tj/nj 目标。两个目标按各自机房偏好分别排序并复核，优先机房无合格候选才回退其他亚太机房。甲骨文使用对应的 `CF_PROXY_RESCUE_443_PORT=443`、`CF_PROXY_RESCUE_8443_PORT=443`，nj 备用允许名单改用已经授权的 443 地址；保留两个独立的 RAM 缓存条目，拒绝旧的 nj:8443 快照。`/dns`、`/fdcheck`、帮助、菜单和自动报告均显示实际端口，不修改客户端配置。
+
+`/cfscan` 手动启动 N1 的 CF 官方 IPv4 优选，完成后沿用原机器人推送；`/fdscan` 继续用于 FD 优选。两者都支持不带 `/`，仅管理员私聊可以执行，不接受参数。扫描只由 N1 执行；N1 离线时甲骨文不代跑。正在扫描或请求已排队时不重复启动，启动结果未确认时也不重试。两个手动入口和定时优选共用运行锁。CF TCP 并发在 `/opt/cf-optimizer/env.sh` 中设置为 `CFST_THREADS=20`（原为 50），下一轮扫描读取生效，不改变三天一次的定时日期。没有新增运行历史或磁盘日志，启动标记位于 `/run/cf-optimizer-bridge`。

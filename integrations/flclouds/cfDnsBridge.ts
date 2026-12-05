@@ -15,13 +15,14 @@ export const DNS_MENU = [
     { command: 'fdcheck', description: '检测当前 FD；可指定 IP:端口，不改 DNS' },
     { command: 'use6', description: '使用 N1 的 CF IPv6 优选第一名' },
     { command: 'fdscan', description: '手动启动 N1 的 FD 优选并推送' },
+    { command: 'cfscan', description: '手动启动 N1 的 CF 官方优选并推送' },
 ];
 
 export function normalizeDnsCommand(text: string): string | null {
-    const input = text.trim().replace(/^(fdtj|fdnj|fd443|fd8443|fdscan|fdcheck)(?=\s|$)/i, '/$1');
+    const input = text.trim().replace(/^(fdtj|fdnj|fd443|fd8443|fdscan|cfscan|fdcheck)(?=\s|$)/i, '/$1');
     if (isIP(input) && !input.includes('%')) return `/set ${input}`;
-    if (/^(fd443|fd8443|fdscan)$/i.test(input)) return `/${input.toLowerCase()}`;
-    const match = input.match(/^\/(dns|set|usecf|usefd|use4|use6|rescue|tj|usetj|settj|rescuetj|fdtj|fdnj|fd443|fd8443|fdscan|fdcheck)(?:@\w+)?(?:\s+([\s\S]*))?$/i);
+    if (/^(fd443|fd8443|fdscan|cfscan)$/i.test(input)) return `/${input.toLowerCase()}`;
+    const match = input.match(/^\/(dns|set|usecf|usefd|use4|use6|rescue|tj|usetj|settj|rescuetj|fdtj|fdnj|fd443|fd8443|fdscan|cfscan|fdcheck)(?:@\w+)?(?:\s+([\s\S]*))?$/i);
     if (!match) return null;
     let name = match[1].toLowerCase();
     const args = (match[2] || '').trim();
@@ -194,7 +195,7 @@ type Message = { text: string; senderId: number; chatId: string; isPrivate: bool
 
 export async function handleCfDnsMessage(message: Message): Promise<boolean> {
     if (!configured()) return false;
-    if (!message.allowBareIp && (isIP(message.text.trim()) || /^(fdtj|fdnj|fd443|fd8443|fdscan|fdcheck)(?:\s|$)/i.test(message.text.trim()))) return false;
+    if (!message.allowBareIp && (isIP(message.text.trim()) || /^(fdtj|fdnj|fd443|fd8443|fdscan|cfscan|fdcheck)(?:\s|$)/i.test(message.text.trim()))) return false;
     const command = normalizeDnsCommand(message.text);
     if (command === null) return false; // Preserve all existing command dispatch.
     if (String(message.senderId) !== process.env.CF_DNS_OWNER_ID || !message.isPrivate
@@ -218,7 +219,7 @@ export async function handleCfDnsMessage(message: Message): Promise<boolean> {
     }
     controllerBusy = true; // Reserve before the first await, across normal and rescue commands.
     try {
-        await message.reply(command === '/fdcheck' || command.startsWith('/fdcheck ') ? '正在检测当前或指定的 FD IP:端口，不修改 DNS…' : command === '/fdscan' ? '正在请求 N1 启动 FD 优选…' : command === '/dns' || command === '/tj' ? '正在查询当前 DNS…' : '正在检测并切换优选 IP，默认使用 N1…');
+        await message.reply(command === '/fdcheck' || command.startsWith('/fdcheck ') ? '正在检测当前或指定的 FD IP:端口，不修改 DNS…' : command === '/cfscan' ? '正在请求 N1 启动 CF 官方优选…' : command === '/fdscan' ? '正在请求 N1 启动 FD 优选…' : command === '/dns' || command === '/tj' ? '正在查询当前 DNS…' : '正在检测并切换优选 IP，默认使用 N1…');
         try {
             const reply = await runPreferred(command,
                 () => queue.submitResult(command, message.senderId),

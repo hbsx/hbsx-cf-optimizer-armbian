@@ -12,7 +12,7 @@ async function main() {
         CF_PROXY_RESCUE_IPS:'39.105.24.90,39.105.108.60',
         CF_PROXY_RESCUE_8443_NAME:'nj.example.com',CF_PROXY_RESCUE_8443_IPS:'166.88.14.71' };
     Object.assign(process.env,env);
-    for (const cmd of ['fd443','fd8443','fdscan']) {
+    for (const cmd of ['fd443','fd8443','fdscan','cfscan']) {
         assert.equal(normalizeDnsCommand(cmd),'/'+cmd);
         assert.equal(normalizeDnsCommand('/'+cmd+'@OriginalBot'),'/'+cmd);
         assert.equal(normalizeDnsCommand('/'+cmd+' unexpected'),'/invalid');
@@ -103,6 +103,7 @@ async function main() {
         const other=await oracleDnsCommand('/fdcheck 47.76.57.98:9999',cache,fdProbe);
         assert.match(other,/47.76.57.98:9999/);assert.equal(writes,3);
         assert.match(await oracleDnsCommand('/fdscan',cache),/N1/);assert.equal(writes,3);
+        assert.match(await oracleDnsCommand('/cfscan',cache),/N1/);assert.equal(writes,3);
         // Domain slots are independent of their actual connection ports.
         const savedPort=process.env.CF_PROXY_RESCUE_8443_PORT;
         const savedIps=process.env.CF_PROXY_RESCUE_8443_IPS;
@@ -137,6 +138,8 @@ async function main() {
     const normal=async()=>({state:'uncertain' as const,reply:'unknown'});
     const reply=await runPreferred('/fdscan',normal,async()=>{backups++;return 'backup';},async()=>{reads++;return 'DNS';});
     assert.match(reply,/未重复/);assert.equal(reads,0);assert.equal(backups,0);
+    assert.match(await runPreferred('/cfscan',normal,async()=>{backups++;return 'backup';},async()=>{reads++;return 'DNS';}),/未重复/);
+    assert.equal(reads,0);assert.equal(backups,0);
     const checkReply=await runPreferred('/fdcheck 82.110.234.167',normal,async()=>{backups++;return 'backup';},async()=>{reads++;return 'DNS';});
     assert.match(checkReply,/仅检测/);assert.equal(reads,0);assert.equal(backups,0);
     console.log('FD port isolation, three-domain DNS and manual scan command tests passed');

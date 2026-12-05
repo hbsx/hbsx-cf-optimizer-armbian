@@ -59,7 +59,7 @@ def accepted_job(job, settings, seen, now=None):
             or not now < job['expires_at'] <= job['created_at'] + 120):
         return False
     command = job.get('command')
-    if command in ('/dns', '/usecf', '/usefd', '/use4', '/use6', '/fd443', '/fd8443', '/fdtj', '/fdnj', '/fdscan'):
+    if command in ('/dns', '/usecf', '/usefd', '/use4', '/use6', '/fd443', '/fd8443', '/fdtj', '/fdnj', '/fdscan', '/cfscan'):
         return True
     if isinstance(command, str) and len(command) <= 64:
         try:
@@ -132,9 +132,10 @@ def execute_job(job, settings):
         if command == '/fdcheck' or command.startswith('/fdcheck '):
             deadline = time.monotonic() + max(0, job['expires_at'] - time.time() - 5)
             return proxy_control.check_fd(command, settings,client_factory=JobDNS,deadline=deadline) + '\n线路：N1。', 'ok'
-        if command == '/fdscan':
+        if command in ('/fdscan', '/cfscan'):
             import manual_proxy_scan
-            return manual_proxy_scan.request_scan(job['expires_at']) + '\n线路：N1。', 'ok'
+            options = {'kind': 'cf'} if command == '/cfscan' else {}
+            return manual_proxy_scan.request_scan(job['expires_at'], **options) + '\n线路：N1。', 'ok'
         client = JobDNS(*settings.dns)
         if command in ('/dns', '/tj'):
             lines = []
