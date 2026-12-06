@@ -37,6 +37,8 @@ FINE_VERIFY = int(os.environ.get('CFST_FINE_VERIFY', 200))
 PORT = int(os.environ.get('CFST_TEST_PORT', 443))
 THREADS = int(os.environ.get('CFST_THREADS', 20))
 PINGS = int(os.environ.get('CFST_PING_COUNT', 4))
+DISCOVERY_THREADS = int(os.environ.get('CFST_DISCOVERY_THREADS', min(THREADS, 10)))
+DISCOVERY_PINGS = int(os.environ.get('CFST_DISCOVERY_PING_COUNT', 1))
 DOWNLOADS = int(os.environ.get('CFST_DOWNLOAD_COUNT', 5))
 ATTEMPTS = int(os.environ.get('CFST_DOWNLOAD_ATTEMPTS', 20))
 SECONDS = int(os.environ.get('CFST_DOWNLOAD_SECONDS', 5))
@@ -80,6 +82,8 @@ def validate():
         raise ValueError('Invalid selection thresholds')
     if not (1 <= FINE_SUBNETS <= 32 and 20 <= FINE_VERIFY <= 1024 and DOWNLOADS <= ATTEMPTS <= 100):
         raise ValueError('Invalid discovery limits')
+    if not (1 <= DISCOVERY_THREADS <= THREADS and 1 <= DISCOVERY_PINGS <= PINGS):
+        raise ValueError('Discovery concurrency and ping count must not exceed fine-scan limits')
     if IPV6:
         if not (4 <= IPV6_SAMPLES <= 256 and 1 <= IPV6_NODE_PORT <= 65535):
             raise ValueError('IPv6: use 4-256 samples per /48 and a valid node port')
@@ -295,27 +299,83 @@ def publish(work, rows, discovered, total, nets, discovery, attempted):
     log('Completed: {} selected IPs; report ready'.format(len(speed_order)))
 
 
-def tcp_probe(targets, total, work, name, allip):
+def tcp_failure_controls():
+    """At most two public cached IPs, only after a failed TCP phase; RAM only."""
+    try:
+        path = OUTPUT / ('best-ips-v6.txt' if IPV6 else 'best-ips.txt')
+        nets = ipv6_ranges() if IPV6 else official_ranges(False)
+        values = path.read_text().splitlines()
+        results = []
+        for text in dict.fromkeys(values):
+            address = ipaddress.ip_address(text.strip())
+            if not any(address.version == net.version and address in net for net in nets):
+                continue
+            try:
+                with socket.create_connection((str(address), PORT), timeout=3):
+                    results.append('{} TCP可连接'.format(address))
+            except OSError:
+                results.append('{} TCP超时或连接失败'.format(address))
+            if len(results) == 2:
+                break
+        return '；旧列表对照：' + '、'.join(results) if results else ''
+    except (OSError, ValueError):
+        return ''
+
+
+def tcp_probe(targets, total, work, name, allip, discovery=False):
     tcp_file = work / (name + '.csv')
-    log('{}: TCP probing {} IPs; port={}, threads={}'.format(name, total, PORT, THREADS))
+    threads = DISCOVERY_THREADS if discovery else THREADS
+    pings = DISCOVERY_PINGS if discovery else PINGS
+    log('{}: TCP probing {} IPs; port={}, threads={}, pings={}'.format(name, total, PORT, threads, pings))
     if isinstance(targets, list):
         target_file = work / (name + '-targets.txt')
         target_file.write_text('\n'.join(targets) + '\n', encoding='utf-8')
         target_args = ['-f', str(target_file)]
     else:
         target_args = ['-ip', targets]
-    cmd = [str(BASE / 'cfst')] + target_args + ['-allip', '-n', str(THREADS), '-t', str(PINGS), '-tp', str(PORT),
-           '-dd', '-p', '0', '-tl', str(int(MAX_LATENCY)), '-tlr', str(MAX_LOSS), '-o', str(tcp_file)]
+    # Request raw successes. Native cfst exports no CSV when its filters remove
+    # everything, which cannot distinguish packet loss from zero connectivity.
+    # Apply the SAME production thresholds below without another probe pass.
+    cmd = [str(BASE / 'cfst')] + target_args + ['-allip', '-n', str(threads), '-t', str(pings), '-tp', str(PORT),
+           '-dd', '-p', '0', '-tl', '9999', '-tlr', '1', '-o', str(tcp_file)]
     if not allip:
         cmd.remove('-allip')
-    subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=1800)
+    tcp_file.unlink(missing_ok=True)
+    try:
+        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=1800)
+    except subprocess.CalledProcessError as error:
+        raise RuntimeError('{}：TCP测速程序退出异常（代码{}），不是空候选结果'.format(name, error.returncode)) from None
+    except subprocess.TimeoutExpired:
+        raise RuntimeError('{}：TCP测速阶段超过运行时间限制'.format(name)) from None
     if not tcp_file.exists():
-        raise RuntimeError('No reachable TCP candidates')
+        raise RuntimeError('{}：TCP测速未返回成功样本（测速程序连接超时内），不等于IP永久失效{}'.format(name, tcp_failure_controls()))
     with tcp_file.open(encoding='utf-8-sig', newline='') as f:
         reader = csv.reader(f)
-        next(reader)
+        next(reader, None)
         candidates = list(reader)
-    return candidates
+    if not candidates:
+        raise RuntimeError('{}：TCP测速结果为空{}'.format(name, tcp_failure_controls()))
+    qualified = []
+    for item in candidates:
+        try:
+            if len(item) < 7:
+                raise ValueError()
+            ipaddress.ip_address(item[0])
+            sent, received = int(item[1]), int(item[2])
+            loss, latency = float(item[3]), float(item[4])
+            if (sent != pings or not 1 <= received <= sent or not math.isfinite(loss)
+                    or not math.isfinite(latency) or not 0 <= loss <= 1 or latency <= 0):
+                raise ValueError()
+            actual_loss = (sent - received) / sent
+            if latency <= MAX_LATENCY and max(loss, actual_loss) <= MAX_LOSS:
+                qualified.append(item)
+        except (ValueError, TypeError):
+            raise RuntimeError('{}：TCP测速CSV字段无效，未使用异常结果'.format(name)) from None
+    log('{}: raw TCP successes={}, passed thresholds={}'.format(name, len(candidates), len(qualified)))
+    if not qualified:
+        raise RuntimeError('{}：{}个IP有TCP响应，但均未达到延迟≤{}ms、丢包≤{:.0%}门槛{}'.format(
+            name, len(candidates), MAX_LATENCY, MAX_LOSS, tcp_failure_controls()))
+    return qualified
 
 
 def check_colos(candidates):
@@ -341,7 +401,7 @@ def scan(nets, work):
     discovery = None
     if AUTO and not IPV6 and MODE != '--smoke':
         count = sum(max(1, n.num_addresses // 256) for n in nets)
-        global_rows = tcp_probe(','.join(map(str, nets)), count, work, 'global-discovery', False)
+        global_rows = tcp_probe(','.join(map(str, nets)), count, work, 'global-discovery', False, discovery=True)
         hits = check_colos(global_rows)
         write_csv(work / 'global-discovery.csv', hits)
         subnets = {}

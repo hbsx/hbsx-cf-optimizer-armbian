@@ -29,6 +29,63 @@ def row(ip='172.64.229.1', latency='65', speed='10', colo='NRT'):
 class ScannerTests(unittest.TestCase):
     def setUp(self): self.m = scanner()
 
+    def run_fake_tcp(self, values, discovery=False, create=True):
+        with tempfile.TemporaryDirectory() as tmp:
+            work=Path(tmp);self.m.OUTPUT=work
+            def native(cmd,**kwargs):
+                if create:
+                    with Path(cmd[cmd.index('-o')+1]).open('w',encoding='utf-8',newline='') as f:
+                        import csv
+                        csv.writer(f).writerows([self.m.HEADER]+values)
+                return types.SimpleNamespace(returncode=0)
+            with patch.object(self.m.subprocess,'run',side_effect=native) as run,patch.object(self.m,'log'):
+                result=self.m.tcp_probe(['172.64.229.1'],1,work,'probe',True,discovery=discovery)
+            return result,run.call_args.args[0]
+
+    def test_native_raw_results_are_filtered_without_loosening_final_thresholds(self):
+        partial=row('172.64.229.2');partial[2]='3';partial[3]='0.25'
+        slow=row('172.64.229.3',latency='251')
+        result,cmd=self.run_fake_tcp([row(),partial,slow])
+        self.assertEqual(result,[row()])
+        self.assertEqual(cmd[cmd.index('-tl')+1],'9999')
+        self.assertEqual(cmd[cmd.index('-tlr')+1],'1')
+        self.assertEqual(cmd[cmd.index('-t')+1],'4')
+
+    def test_filtered_successes_report_threshold_failure_not_no_connectivity(self):
+        partial=row();partial[2]='3';partial[3]='0.25'
+        with self.assertRaisesRegex(RuntimeError,'有TCP响应.*门槛'):
+            self.run_fake_tcp([partial])
+
+    def test_missing_csv_is_classified_as_no_native_success_samples(self):
+        with self.assertRaisesRegex(RuntimeError,'未返回成功样本'):
+            self.run_fake_tcp([],create=False)
+
+    def test_stale_native_csv_cannot_be_reused_after_a_failed_probe(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work=Path(tmp);self.m.OUTPUT=work
+            (work/'probe.csv').write_text('old data')
+            with patch.object(self.m.subprocess,'run',return_value=types.SimpleNamespace(returncode=0)), \
+                    patch.object(self.m,'log'),self.assertRaisesRegex(RuntimeError,'未返回成功样本'):
+                self.m.tcp_probe(['172.64.229.1'],1,work,'probe',True)
+            self.assertFalse((work/'probe.csv').exists())
+
+    def test_discovery_reduces_connection_count_but_final_scan_keeps_four_pings(self):
+        first=row();first[1]=first[2]='1'
+        result,cmd=self.run_fake_tcp([first],discovery=True)
+        self.assertEqual(result,[first])
+        self.assertEqual(cmd[cmd.index('-n')+1],'10')
+        self.assertEqual(cmd[cmd.index('-t')+1],'1')
+        _,cmd=self.run_fake_tcp([row()])
+        self.assertEqual(cmd[cmd.index('-n')+1],'20')
+        self.assertEqual(cmd[cmd.index('-t')+1],'4')
+
+    def test_invalid_native_fields_are_not_published(self):
+        for changes in [{4:'nan'},{3:'nan'},{2:'0'},{1:'0'},{1:'1'},{0:'invalid'}]:
+            value=row()
+            for index,text in changes.items():value[index]=text
+            with self.subTest(changes=changes),self.assertRaisesRegex(RuntimeError,'CSV字段无效'):
+                self.run_fake_tcp([value])
+
     def test_identify_requires_success_and_exact_colo(self):
         for body, code, accepted in [('colo=NRT\n\nCURL_META:200', 0, True), ('colo=HKG\n\nCURL_META:200', 0, False), ('colo=NRT\n\nCURL_META:403', 0, False), ('colo=NRT\n\nCURL_META:200', 28, False)]:
             result = types.SimpleNamespace(stdout=body, returncode=code)
